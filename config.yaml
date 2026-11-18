@@ -1,0 +1,39 @@
+# Configuración única del pipeline.
+# Es el contrato entre los módulos: ningún parámetro debe estar escrito en el código.
+
+paths:
+  dataset: data/cohface          # dataset descargado por el usuario (no versionado)
+  signals: results/signals       # B3: señal cruda por vídeo (.csv)
+  rpm: results/rpm               # B5: rpm por ventana (.csv)
+  figures: results               # B7: tablas y figuras
+
+video:
+  target_fps: 20                 # remuestreo a FPS fijo
+  max_seconds: null              # null = vídeo completo
+
+roi:
+  source: pose                   # pose | face
+  landmarks: [11, 12]            # hombros izquierdo/derecho (MediaPipe Pose)
+  expand_down: 0.35              # alto de la ROI hacia el tórax (fracción de la dist. entre hombros)
+  min_detection_confidence: 0.5
+
+signal:
+  method: optical_flow           # optical_flow | mean_intensity
+  detrend: true
+
+filter:
+  band: [0.1, 0.5]               # Hz -> 6-30 rpm
+  order: 4
+
+window:
+  length_s: 30
+  overlap: 0.5
+
+quality:
+  min_snr_db: 3.0                # SNR en banda respiratoria
+  max_global_motion: 0.05        # descarta movimiento corporal excesivo
+  min_roi_valid_ratio: 0.8       # fracción mínima de frames con ROI válida
+
+evaluation:
+  scenarios: [reposo, habla, movimiento]
+  baseline: mean_intensity       # método base de comparación

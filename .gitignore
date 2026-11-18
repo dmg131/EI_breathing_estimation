@@ -1,0 +1,16 @@
+# Datos y resultados: no se versionan (licencia del dataset / ficheros generados)
+data/*
+!data/.gitkeep
+results/*
+!results/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Entorno
+.DS_Store
+.vscode/

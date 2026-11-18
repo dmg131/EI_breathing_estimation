@@ -1,0 +1,17 @@
+# Visión y lectura de vídeo (B1-B3)
+opencv-python
+mediapipe
+
+# Señal y datos (B4-B5)
+numpy
+scipy
+pandas
+pyyaml
+h5py          # lectura de la señal de referencia de COHFACE
+
+# Evaluación y figuras (B7)
+matplotlib
+scikit-learn
+
+# Panel / demo (B6)
+streamlit
