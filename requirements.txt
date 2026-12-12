@@ -1,6 +1,6 @@
 # Visión y lectura de vídeo (B1-B3)
 opencv-python
-mediapipe
+mediapipe==0.10.21
 
 # Señal y datos (B4-B5)
 numpy
