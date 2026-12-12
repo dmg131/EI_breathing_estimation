@@ -13,6 +13,8 @@ from . import ROOT, load_config
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.request import urlretrieve
 
 import cv2
 import numpy as np
@@ -38,6 +40,14 @@ _FLOW_PARAMS = dict(pyr_scale=0.5, levels=3, winsize=15,
 _MOTION_SIZE = (64, 64)
 
 _VIDEO_EXTS = (".avi", ".mp4", ".mkv", ".mov")
+
+# Modelo oficial de MediaPipe Tasks para versiones de mediapipe sin mp.solutions.
+# Se guarda dentro de data/ (ignorado por git) y solo se descarga una vez.
+_POSE_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+)
+_POSE_MODEL_DEFAULT = ROOT / "data" / "pose_landmarker_lite.task"
 
 
 # --- Funciones auxiliares ---------------------------------------------------
@@ -228,6 +238,90 @@ def read_reference(path, cfg=None) -> tuple[np.ndarray, np.ndarray, float]:
 _POSE = None
 
 
+def _ensure_pose_model(cfg) -> Path:
+    """Devuelve la ruta al modelo .task de PoseLandmarker, descargándolo si falta."""
+    custom = (cfg.get("roi") or {}).get("model_path")
+    model_path = (ROOT / custom) if custom else _POSE_MODEL_DEFAULT
+    if model_path.is_file() and model_path.stat().st_size > 0:
+        return model_path
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = model_path.with_suffix(".task.tmp")
+    try:
+        urlretrieve(_POSE_MODEL_URL, tmp_path)
+        tmp_path.replace(model_path)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"No se pudo descargar el modelo de MediaPipe Pose en {model_path}. "
+            f"Descárgalo manualmente desde {_POSE_MODEL_URL} y guárdalo en esa ruta."
+        ) from exc
+    return model_path
+
+
+class _TasksPoseWrapper:
+    """
+    Adaptador de mediapipe.tasks.vision.PoseLandmarker con la misma interfaz
+    (.process(frame_rgb) y context manager) que el antiguo mp.solutions.pose.Pose.
+    """
+
+    def __init__(self, cfg, fps=None):
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision as mp_vision
+
+        conf = float(cfg["roi"]["min_detection_confidence"])
+        model_path = _ensure_pose_model(cfg)
+        options = mp_vision.PoseLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=str(model_path)),
+            running_mode=mp_vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=conf,
+            min_pose_presence_confidence=conf,
+            min_tracking_confidence=conf,
+        )
+        self._landmarker = mp_vision.PoseLandmarker.create_from_options(options)
+        step_fps = float(fps) if fps and fps > 0 else float(cfg["video"]["target_fps"])
+        self._step_ms = max(1, int(round(1000.0 / step_fps)))
+        self._ts_ms = 0
+
+    def process(self, frame_rgb):
+        rgb = np.ascontiguousarray(frame_rgb, dtype=np.uint8)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        self._ts_ms += self._step_ms
+        res = self._landmarker.detect_for_video(mp_image, self._ts_ms)
+        if not res.pose_landmarks:
+            return SimpleNamespace(pose_landmarks=None)
+        return SimpleNamespace(pose_landmarks=SimpleNamespace(landmark=res.pose_landmarks[0]))
+
+    def close(self):
+        if self._landmarker is not None:
+            self._landmarker.close()
+            self._landmarker = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+
+def _create_pose(cfg, fps=None):
+    """
+    Crea un detector de MediaPipe Pose compatible tanto con la API clásica
+    (mp.solutions.pose.Pose) como con la API moderna (mediapipe.tasks.vision).
+    """
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "pose"):
+        conf = float(cfg["roi"]["min_detection_confidence"])
+        return mp.solutions.pose.Pose(
+            static_image_mode=False,
+            model_complexity=1,
+            min_detection_confidence=conf,
+            min_tracking_confidence=conf,
+        )
+    return _TasksPoseWrapper(cfg, fps=fps)
+
+
 def _get_pose(cfg):
     """
     Instancia de MediaPipe Pose reutilizable.
@@ -238,13 +332,7 @@ def _get_pose(cfg):
     """
     global _POSE
     if _POSE is None:
-        conf = float(cfg["roi"]["min_detection_confidence"])
-        _POSE = mp.solutions.pose.Pose(
-            static_image_mode=False,
-            model_complexity=1,
-            min_detection_confidence=conf,
-            min_tracking_confidence=conf,
-        )
+        _POSE = _create_pose(cfg)
     return _POSE
 
 
@@ -288,7 +376,11 @@ def detect_roi(frame, cfg, pose=None):
     # La visibilidad del landmark es la confianza real de ESTE frame: sin este
     # filtro MediaPipe devuelve hombros "inventados" cuando el torso sale del plano.
     min_conf = float(cfg["roi"]["min_detection_confidence"])
-    if min(getattr(a, "visibility", 1.0), getattr(b, "visibility", 1.0)) < min_conf:
+    vis_a = getattr(a, "visibility", 1.0)
+    vis_b = getattr(b, "visibility", 1.0)
+    vis_a = 1.0 if vis_a is None else float(vis_a)
+    vis_b = 1.0 if vis_b is None else float(vis_b)
+    if min(vis_a, vis_b) < min_conf:
         return (0, 0, 0, 0), False
 
     xa, ya = a.x * w, a.y * h
@@ -427,18 +519,12 @@ def process_video(video_path, cfg):
     max_size = cfg["video"].get("max_size")
 
     # --- PASADA 1: detección de ROI (B2) + movimiento global (B3) ---
-    conf = float(cfg["roi"]["min_detection_confidence"])
     roi_valid = []
     valid_boxes = []
     gm = []
     prev_small = None
     first_shape = None
-    with mp.solutions.pose.Pose(
-        static_image_mode=False,
-        model_complexity=1,
-        min_detection_confidence=conf,
-        min_tracking_confidence=conf,
-    ) as pose:
+    with _create_pose(cfg, fps=fps) as pose:
         for frame in iter_video(video_path, fps, max_s, max_size):
             if first_shape is None:
                 first_shape = frame.shape
