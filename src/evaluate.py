@@ -10,14 +10,21 @@ Compara las rpm estimadas con la señal de respiración de referencia del datase
 Salida: tablas y figuras en results/
 """
 
+import argparse
 from pathlib import Path
+import sys
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import LeaveOneGroupOut
 import math
-from . import load_config
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from src import ROOT, load_config
+else:
+    from . import ROOT, load_config
 
 
 def reference_rpm(ref_signal, fs, cfg):
@@ -93,9 +100,14 @@ def compare_with_baseline(df, cfg):
 
 def _accepted_windows(df):
     reliable = df["reliable"]
-    if not pd.api.types.is_bool_dtype(reliable) or reliable.isna().any():
-        raise ValueError("reliable debe contener True o False en todas las ventanas")
-    return reliable.to_numpy(dtype=bool)
+    if reliable.isna().any():
+        raise ValueError("reliable debe contener True/False (o 1/0) en todas las ventanas")
+    if pd.api.types.is_bool_dtype(reliable):
+        return reliable.to_numpy(dtype=bool)
+    vals = pd.to_numeric(reliable, errors="raise")
+    if not vals.isin([0, 1]).all():
+        raise ValueError("reliable debe contener True/False o 0/1 en todas las ventanas")
+    return vals.to_numpy(dtype=bool)
 
 
 def abstention_analysis(df, cfg):
@@ -183,52 +195,237 @@ def plot_evolution(df, out_path):
 def fit_predict_fold(train, inputs, cfg):
     """Devuelve las predicciones para las ventanas del sujeto de prueba."""
     baseline = cfg["evaluation"]["baseline"]
-    if baseline != "train_median":
-        raise ValueError(f"Método base sin implementar: {baseline!r}")
 
-    ref = train["rpm_ref"].to_numpy(dtype=float)
-    ref = ref[np.isfinite(ref)]
-    if ref.size == 0:
-        raise ValueError("El entrenamiento no contiene referencias válidas")
+    if "rpm_base" in inputs.columns and np.isfinite(inputs["rpm_base"].to_numpy(dtype=float)).any():
+        rpm_base = inputs["rpm_base"].to_numpy(dtype=float)
+    else:
+        ref = train["rpm_ref"].to_numpy(dtype=float)
+        ref = ref[np.isfinite(ref)]
+        if ref.size == 0:
+            raise ValueError("El entrenamiento no contiene referencias válidas")
+        if baseline != "train_median":
+            print(
+                f"[evaluate] aviso: método base {baseline!r} sin columna 'rpm_base'; "
+                "se usa la mediana del entrenamiento como respaldo."
+            )
+        rpm_base = np.median(ref)
 
     return pd.DataFrame(
         {
             "rpm_pred": inputs["rpm"].to_numpy(dtype=float),
-            "rpm_base": np.median(ref),
+            "rpm_base": rpm_base,
             "reliable": _accepted_windows(inputs),
         },
         index=inputs.index,
     )
 
 
-def load_windows(cfg):
-    """Alinea las estimaciones y referencias por grabación y centro de ventana."""
-    paths = cfg["paths"]
-    rpm_dir = Path(paths["rpm"])
-    ref = pd.read_csv(
-        paths["reference_windows"],
-        usecols=["subject", "recording_id", "scenario", "t_centro", "rpm_ref"],
-        dtype={"subject": str, "recording_id": str, "t_centro": float,
-               "rpm_ref": float},
+def _resolve_path(raw_path):
+    """Resuelve una ruta relativa probando primero el directorio actual y luego ROOT."""
+    p = Path(raw_path)
+    if p.is_absolute() or p.exists():
+        return p
+    candidate = ROOT / p
+    return candidate if candidate.exists() else p
+
+
+def _read_estimated_csv(path: Path, recording_id: str | None = None) -> pd.DataFrame:
+    """Lee un CSV de RPM estimados (Contrato 2: t_centro, rpm, reliable)."""
+    estimates = pd.read_csv(
+        path,
+        usecols=["t_centro", "rpm", "reliable"],
+        dtype={"t_centro": float, "rpm": float},
+    )
+    estimates["reliable"] = _accepted_windows(estimates)
+    estimates["recording_id"] = recording_id or path.stem
+    return estimates
+
+
+def _breath_times_to_window_rpm(
+    breath_times: np.ndarray, t_centros: np.ndarray, length_s: float
+) -> np.ndarray:
+    """Convierte marcas temporales de respiraciones (time_s) a rpm_ref por ventana."""
+    times = np.sort(breath_times[np.isfinite(breath_times)])
+    half = 0.5 * float(length_s)
+    out = []
+    for tc in t_centros:
+        in_win = times[(times >= tc - half) & (times <= tc + half)]
+        if in_win.size >= 2 and (in_win[-1] - in_win[0]) > 0:
+            out.append(60.0 * (in_win.size - 1) / float(in_win[-1] - in_win[0]))
+        else:
+            out.append(np.nan)
+    return np.asarray(out, dtype=float)
+
+
+def _load_reference_for_single_recording(
+    ref_path: Path, estimates: pd.DataFrame, cfg: dict
+) -> pd.DataFrame:
+    """
+    Carga el fichero de referencia/anotación para una grabación concreta.
+    Soporta:
+      1. Tabla agregada de referencia por ventana (subject, recording_id, scenario, t_centro, rpm_ref).
+      2. CSV individual por ventana (t_centro, rpm_ref o rpm).
+      3. CSV de anotaciones por instante de respiración (time_s / breath_id, time_s).
+    """
+    rec_id = str(estimates["recording_id"].iloc[0])
+    default_subject = rec_id.split("_")[0]
+    raw_ref = pd.read_csv(ref_path)
+    cols = set(raw_ref.columns)
+
+    # Caso 1: tabla agregada por ventana con recording_id
+    if {"recording_id", "t_centro", "rpm_ref"}.issubset(cols):
+        sub = raw_ref[raw_ref["recording_id"].astype(str) == rec_id].copy()
+        if sub.empty and raw_ref["recording_id"].nunique() == 1:
+            sub = raw_ref.copy()
+            sub["recording_id"] = rec_id
+        if sub.empty:
+            raise ValueError(
+                f"No se encontró recording_id={rec_id!r} en el fichero de referencia {ref_path}"
+            )
+        if "subject" not in sub.columns:
+            sub["subject"] = default_subject
+        if "scenario" not in sub.columns:
+            sub["scenario"] = "default"
+        sub["subject"] = sub["subject"].astype(str)
+        sub["recording_id"] = sub["recording_id"].astype(str)
+        sub["t_centro"] = pd.to_numeric(sub["t_centro"], errors="coerce")
+        sub["rpm_ref"] = pd.to_numeric(sub["rpm_ref"], errors="coerce")
+        return sub[["subject", "recording_id", "scenario", "t_centro", "rpm_ref"]]
+
+    # Caso 2: CSV individual por ventana (t_centro + rpm_ref o rpm)
+    if "t_centro" in cols and ("rpm_ref" in cols or "rpm" in cols):
+        rpm_col = "rpm_ref" if "rpm_ref" in cols else "rpm"
+        sub = pd.DataFrame({
+            "subject": raw_ref["subject"].astype(str) if "subject" in cols else default_subject,
+            "recording_id": rec_id,
+            "scenario": raw_ref["scenario"] if "scenario" in cols else "default",
+            "t_centro": pd.to_numeric(raw_ref["t_centro"], errors="coerce"),
+            "rpm_ref": pd.to_numeric(raw_ref[rpm_col], errors="coerce"),
+        })
+        return sub
+
+    # Caso 3: CSV de anotaciones crudas con instantes de respiración (time_s)
+    if "time_s" in cols:
+        length_s = float(cfg["window"]["length_s"])
+        t_centros = estimates["t_centro"].to_numpy(dtype=float)
+        rpm_ref = _breath_times_to_window_rpm(
+            pd.to_numeric(raw_ref["time_s"], errors="coerce").to_numpy(dtype=float),
+            t_centros,
+            length_s,
+        )
+        return pd.DataFrame({
+            "subject": default_subject,
+            "recording_id": rec_id,
+            "scenario": "default",
+            "t_centro": t_centros,
+            "rpm_ref": rpm_ref,
+        })
+
+    raise ValueError(
+        f"Formato de referencia no reconocido en {ref_path}. "
+        f"Columnas encontradas: {list(raw_ref.columns)}"
     )
 
+
+def load_windows(cfg, rpm_path=None, ref_path=None):
+    """
+    Alinea las estimaciones y referencias por grabación y centro de ventana.
+
+    - Si rpm_path es un archivo CSV individual, evalúa solo esa grabación frente a ref_path.
+    - Si rpm_path es un directorio (o None -> cfg['paths']['rpm']), carga únicamente las
+      grabaciones cuyo CSV de RPM estimado exista en ese directorio, omitiendo las que falten.
+    """
+    paths = cfg.get("paths", {})
+    rpm_target = _resolve_path(rpm_path) if rpm_path else _resolve_path(paths.get("rpm", "results/rpm"))
+    default_ref = paths.get("reference_windows", ROOT / "results" / "referencias_por_ventana.csv")
+    ref_target = _resolve_path(ref_path) if ref_path else _resolve_path(default_ref)
+
+    if not ref_target.exists():
+        raise FileNotFoundError(f"No se encontró la ruta de referencia/anotación: {ref_target}")
+
     keys = ["recording_id", "t_centro"]
+
+    # Modo archivo individual de RPM estimado
+    if rpm_target.is_file():
+        estimates = _read_estimated_csv(rpm_target)
+        ref_file = (ref_target / rpm_target.name) if ref_target.is_dir() else ref_target
+        if not ref_file.is_file():
+            raise FileNotFoundError(f"No se encontró el fichero de referencia: {ref_file}")
+        ref = _load_reference_for_single_recording(ref_file, estimates, cfg)
+        windows = ref.merge(
+            estimates,
+            on=keys,
+            how="inner",
+            validate="one_to_one",
+        )
+        if windows.empty:
+            raise ValueError(
+                f"No coincidió ninguna ventana (t_centro) entre {rpm_target.name} y {ref_file.name}."
+            )
+        return windows
+
+    # Modo directorio: evaluar solo las grabaciones que ya tienen RPM estimado
+    if not rpm_target.is_dir():
+        raise FileNotFoundError(f"No se encontró la ruta de RPM estimados: {rpm_target}")
+
+    # Subcaso: ref_target también es un directorio con un CSV anotado por grabación
+    if ref_target.is_dir():
+        paired = []
+        available_ids = []
+        for est_path in sorted(rpm_target.glob("*.csv")):
+            ann_path = ref_target / est_path.name
+            if not ann_path.is_file():
+                continue
+            estimates = _read_estimated_csv(est_path)
+            ref_sub = _load_reference_for_single_recording(ann_path, estimates, cfg)
+            merged = ref_sub.merge(estimates, on=keys, how="inner", validate="one_to_one")
+            if not merged.empty:
+                paired.append(merged)
+                available_ids.append(est_path.stem)
+        if not paired:
+            raise FileNotFoundError(
+                f"No se encontraron pares coincidentes entre {rpm_target} y {ref_target}."
+            )
+        print(f"[evaluate] cargadas {len(available_ids)} grabaciones: {', '.join(available_ids)}")
+        return pd.concat(paired, ignore_index=True)
+
+    ref = pd.read_csv(
+        ref_target,
+        usecols=["subject", "recording_id", "scenario", "t_centro", "rpm_ref"],
+        dtype={"subject": str, "recording_id": str, "t_centro": float, "rpm_ref": float},
+    )
     if ref.empty or ref[keys].isna().any().any():
         raise ValueError("Faltan grabaciones o tiempos en la tabla de referencia")
 
     recordings = []
-    for recording_id in ref["recording_id"].unique():
-        path = rpm_dir / f"{recording_id}.csv"
-        estimates = pd.read_csv(
-            path,
-            usecols=["t_centro", "rpm", "reliable"],
-            dtype={"t_centro": float, "rpm": float, "reliable": "boolean"},
-        )
-        _accepted_windows(estimates)
-        estimates["recording_id"] = recording_id
-        recordings.append(estimates)
+    available_ids = []
+    missing_ids = []
 
-    windows = ref.merge(
+    for recording_id in ref["recording_id"].unique():
+        path = rpm_target / f"{recording_id}.csv"
+        if not path.is_file():
+            missing_ids.append(recording_id)
+            continue
+        recordings.append(_read_estimated_csv(path, recording_id=recording_id))
+        available_ids.append(recording_id)
+
+    if missing_ids:
+        print(
+            f"[evaluate] omitidas {len(missing_ids)} grabaciones sin RPM estimado en {rpm_target}: "
+            f"{', '.join(missing_ids)}"
+        )
+    if not recordings:
+        raise FileNotFoundError(
+            f"No hay ningún CSV de RPM estimado en {rpm_target} que coincida con {ref_target}."
+        )
+
+    print(
+        f"[evaluate] cargadas {len(available_ids)}/{ref['recording_id'].nunique()} grabaciones: "
+        f"{', '.join(available_ids)}"
+    )
+
+    ref_available = ref[ref["recording_id"].isin(available_ids)].copy()
+    windows = ref_available.merge(
         pd.concat(recordings, ignore_index=True),
         on=keys,
         how="outer",
@@ -238,49 +435,114 @@ def load_windows(cfg):
 
     unmatched = windows["_merge"] != "both"
     if unmatched.any():
-        example = windows.loc[unmatched, keys + ["_merge"]].iloc[0].to_dict()
-        raise ValueError(f"Hay ventanas sin pareja. Primer caso: {example}")
+        n_unmatched = int(unmatched.sum())
+        print(
+            f"[evaluate] aviso: se descartaron {n_unmatched} ventanas sin pareja exacta en t_centro."
+        )
+        windows = windows.loc[~unmatched].copy()
+
+    if windows.empty:
+        raise ValueError("No quedó ninguna ventana emparejada tras la alineación.")
 
     return windows.drop(columns="_merge")
 
 
+def parse_args(argv=None):
+    """Argumentos CLI opcionales para rutas de RPM estimado, RPM anotado y salida."""
+    parser = argparse.ArgumentParser(
+        description="B7 · Evaluación experimental de frecuencia respiratoria."
+    )
+    parser.add_argument(
+        "rpm_pos",
+        nargs="?",
+        default=None,
+        help="Ruta opcional al archivo CSV o directorio de RPM estimados.",
+    )
+    parser.add_argument(
+        "ref_pos",
+        nargs="?",
+        default=None,
+        help="Ruta opcional al archivo CSV de RPM anotados / referencia.",
+    )
+    parser.add_argument(
+        "--rpm",
+        "--estimated",
+        dest="rpm",
+        default=None,
+        help="Ruta al archivo CSV o directorio de RPM estimados (por defecto cfg['paths']['rpm']).",
+    )
+    parser.add_argument(
+        "--ref",
+        "--annotated",
+        dest="ref",
+        default=None,
+        help="Ruta al archivo CSV de RPM anotados o tabla de referencias por ventana.",
+    )
+    parser.add_argument(
+        "--out",
+        dest="out",
+        default=None,
+        help="Directorio de salida para tablas y figuras (por defecto cfg['paths']['figures']).",
+    )
+    args = parser.parse_args(argv)
+    args.rpm_path = args.rpm or args.rpm_pos
+    args.ref_path = args.ref or args.ref_pos
+    return args
 
-def main():
+
+def main(argv=None):
+    args = parse_args(argv)
     cfg = load_config()
-    df = load_windows(cfg).reset_index(drop=True)
+    df = load_windows(cfg, rpm_path=args.rpm_path, ref_path=args.ref_path).reset_index(drop=True)
 
     subjects = df["subject"]
-    if subjects.isna().any() or subjects.nunique() < 2:
-        raise ValueError("Se necesitan al menos dos sujetos y un ID en cada ventana")
+    if subjects.isna().any():
+        raise ValueError("Falta el identificador de sujeto ('subject') en alguna ventana")
 
-    folds = []
     output_cols = ["rpm_pred", "rpm_base", "reliable"]
-    splitter = LeaveOneGroupOut()
 
-    for train_idx, test_idx in splitter.split(df, groups=subjects):
-        train = df.iloc[train_idx].copy()
-        test = df.iloc[test_idx].copy()
+    if subjects.nunique() >= 2:
+        folds = []
+        splitter = LeaveOneGroupOut()
 
-        # Reservamos la referencia del sujeto de prueba para calcular el error.
-        inputs = test.drop(columns=["rpm_ref", "rpm_pred", "rpm_base"], errors="ignore")
-        pred = fit_predict_fold(train, inputs, cfg)
+        for train_idx, test_idx in splitter.split(df, groups=subjects):
+            train = df.iloc[train_idx].copy()
+            test = df.iloc[test_idx].copy()
 
-        # Cada predicción debe corresponder a una ventana de prueba.
-        if not pred.index.is_unique or set(pred.index) != set(test.index):
-            raise ValueError("Las predicciones no coinciden con las ventanas de prueba")
+            # Reservamos la referencia del sujeto de prueba para calcular el error.
+            inputs = test.drop(columns=["rpm_ref", "rpm_pred", "rpm_base"], errors="ignore")
+            pred = fit_predict_fold(train, inputs, cfg)
 
-        test[output_cols] = pred.loc[test.index, output_cols]
-        folds.append(test)
+            # Cada predicción debe corresponder a una ventana de prueba.
+            if not pred.index.is_unique or set(pred.index) != set(test.index):
+                raise ValueError("Las predicciones no coinciden con las ventanas de prueba")
 
-    # Cada ventana tiene ahora una predicción obtenida fuera de entrenamiento.
-    results = pd.concat(folds).sort_index()
-    out = Path(cfg.get("out_dir", "resultados"))
+            test[output_cols] = pred.loc[test.index, output_cols]
+            folds.append(test)
+
+        # Cada ventana tiene ahora una predicción obtenida fuera de entrenamiento.
+        results = pd.concat(folds).sort_index()
+    else:
+        print(
+            "[evaluate] solo hay 1 sujeto disponible: se evalúa directamente sin partición Leave-One-Subject-Out."
+        )
+        results = df.copy()
+        results["rpm_pred"] = results["rpm"].to_numpy(dtype=float)
+        if "rpm_base" not in results.columns:
+            results["rpm_base"] = np.nan
+        results["reliable"] = _accepted_windows(results)
+
+    default_out = cfg.get("out_dir") or (ROOT / cfg.get("paths", {}).get("figures", "results"))
+    out = Path(args.out) if args.out else Path(default_out)
     out.mkdir(parents=True, exist_ok=True)
 
     results.to_csv(out / "predicciones.csv", index=False)
-    metrics_by_scenario(results, cfg).to_csv(out / "por_escenario.csv", index=False)
-    compare_with_baseline(results, cfg).to_csv(out / "comparacion.csv", index=False)
-    abstention_analysis(results, cfg).to_csv(out / "abstencion.csv", header=["valor"])
+    by_scenario = metrics_by_scenario(results, cfg)
+    by_scenario.to_csv(out / "por_escenario.csv", index=False)
+    comparison = compare_with_baseline(results, cfg)
+    comparison.to_csv(out / "comparacion.csv", index=False)
+    abstention = abstention_analysis(results, cfg)
+    abstention.to_csv(out / "abstencion.csv", header=["valor"])
 
     plot_bland_altman(results, out / "bland_altman.png")
 
@@ -288,6 +550,13 @@ def main():
     keys = ["subject", "recording_id"] if "recording_id" in results else ["subject"]
     for i, (_, recording) in enumerate(results.groupby(keys, sort=False), start=1):
         plot_evolution(recording, out / f"evolucion_{i:03d}.png")
+
+    print(
+        f"[evaluate] resultados guardados en {out} | "
+        f"MAE sin filtrar: {abstention['mae_sin_filtrar']:.2f} rpm | "
+        f"MAE aceptadas: {abstention['mae_aceptadas']:.2f} rpm "
+        f"(descartes: {abstention['descartes_pct']:.1f}%)"
+    )
 
 
 if __name__ == "__main__":
