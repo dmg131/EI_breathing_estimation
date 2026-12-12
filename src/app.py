@@ -2,15 +2,16 @@
 B6 · Panel del servicio (demo de espejo inteligente).
 
 Vista mínima con dos modos seleccionables desde la barra lateral:
-  - Espejo en vivo: interfaz ambiental minimalista pensada para uso
-    en tiempo real frente al espejo (webcam en vivo o sesión cargada).
+  - Espejo en vivo: simula un espejo inteligente real mostrando el streaming
+    de la webcam en directo junto a la estimación de frecuencia respiratoria,
+    la regla de abstención y la curva de evolución.
   - Sesión interactiva · Línea de tiempo: reproducción paso a paso
-    de una sesión (CSV de señal/RPM o vídeo) para observar la evolución, la
-    regla de abstención y el modo enfocado de respiración guiada.
+    de una sesión (CSV de señal/RPM o vídeo) para observar la evolución y la
+    regla de abstención.
 
 Fuente: webcam en vivo, vídeo del dataset o CSV de señal/RPM.
-Privacidad por diseño: todo el procesado es local y nunca se almacena imagen
-ni vídeo del usuario, únicamente la serie temporal derivada.
+Privacidad por diseño: todo el procesado es local en memoria y nunca se
+almacena imagen ni vídeo en disco, únicamente la serie temporal derivada.
 
 Ejecución:  streamlit run src/app.py
 """
@@ -28,7 +29,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -58,13 +58,6 @@ SOURCE_WEBCAM = "Webcam en vivo"
 SOURCE_SIGNAL_CSV = "Señal cruda CSV (B4-B5 en vivo)"
 SOURCE_RPM_CSV = "RPM precalculado CSV"
 SOURCE_VIDEO = "Vídeo local"
-
-BREATHING_PRESETS = {
-    "Relajación (4-2-6 · 5 rpm)": (4, 2, 6, 0),
-    "Respiración cuadrada (4-4-4-4 · 3,8 rpm)": (4, 4, 4, 4),
-    "Calma suave (4-0-6 · 6 rpm)": (4, 0, 6, 0),
-    "Equilibrio (5-0-5 · 6 rpm)": (5, 0, 5, 0),
-}
 
 
 # ---------------------------------------------------------------------------
@@ -193,6 +186,31 @@ def _inject_styles(dark_mirror: bool) -> None:
                 color: #cbd5e1;
                 margin: 0.25rem 0 0.65rem 0;
                 letter-spacing: 0.01em;
+            }
+            div[data-testid="stImage"] img {
+                border-radius: 20px;
+                border: 2px solid rgba(148, 163, 184, 0.28);
+                box-shadow: 0 18px 45px rgba(0, 0, 0, 0.55), 0 0 24px rgba(56, 189, 248, 0.08);
+            }
+            .mirror-standby {
+                aspect-ratio: 16 / 10;
+                background: linear-gradient(145deg, rgba(30, 41, 59, 0.55) 0%, rgba(15, 23, 42, 0.88) 55%, rgba(7, 10, 16, 0.95) 100%);
+                border: 2px solid rgba(148, 163, 184, 0.24);
+                border-radius: 20px;
+                box-shadow: 0 18px 45px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                text-align: center;
+                padding: 2rem;
+                color: #94a3b8;
+            }
+            .mirror-standby-title {
+                font-size: 1.2rem;
+                font-weight: 600;
+                color: #e2e8f0;
+                margin-bottom: 0.45rem;
             }
             </style>
             """,
@@ -668,7 +686,6 @@ def sidebar(cfg: dict[str, Any]) -> dict[str, Any]:
                 SOURCE_WEBCAM if mode == MODE_MIRROR_LIVE else SOURCE_SIGNAL_CSV
             )
             st.session_state["timeline_playing"] = False
-            st.session_state["breathing_active"] = False
             if mode == MODE_SESSION_TIMELINE:
                 st.session_state["webcam_running"] = False
         st.session_state["_prev_mode"] = mode
@@ -692,13 +709,19 @@ def sidebar(cfg: dict[str, Any]) -> dict[str, Any]:
 
         if source_type == SOURCE_WEBCAM:
             cam_index = st.number_input("Índice de cámara", min_value=0, max_value=5, value=0, step=1)
-            show_preview = st.toggle(
-                "Mostrar guía de encuadre (no se guarda)",
-                value=False,
-                help="Por privacidad viene desactivada. Actívala solo para comprobar la ROI en directo.",
+            mirror_flip = st.toggle(
+                "Efecto espejo (invertir horizontal)",
+                value=True,
+                help="Invierte la imagen horizontalmente para comportarse como un espejo real.",
+            )
+            show_roi = st.toggle(
+                "Mostrar recuadro de ROI (tórax/hombros)",
+                value=True,
+                help="Superpone la zona de seguimiento sobre el streaming en directo (no se guarda imagen).",
             )
             source_payload["camera_index"] = int(cam_index)
-            source_payload["show_preview"] = bool(show_preview)
+            source_payload["mirror_flip"] = bool(mirror_flip)
+            source_payload["show_roi"] = bool(show_roi)
 
         elif source_type == SOURCE_SIGNAL_CSV:
             sig_files = _discover_csvs(
@@ -1050,165 +1073,35 @@ def show_evolution(
     plt.close(fig)
 
 
-def _render_breathing_widget(
-    inhale_s: int,
-    hold1_s: int,
-    exhale_s: int,
-    hold2_s: int,
-    dark_mirror: bool,
-    focused: bool,
-) -> None:
-    """Guía visual suave en HTML/JS local (60 fps sin recargar Streamlit)."""
-    bg = "#0f172a" if dark_mirror else "#f8fafc"
-    text_main = "#f8fafc" if dark_mirror else "#0f172a"
-    text_sub = "#94a3b8" if dark_mirror else "#475569"
-    border = "rgba(148,163,184,0.22)" if dark_mirror else "rgba(148,163,184,0.35)"
-    height = 360 if focused else 290
-    ring_size = 185 if focused else 145
-
-    html = f"""
-    <div style="
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-        background: {bg};
-        color: {text_main};
-        border: 1px solid {border};
-        border-radius: 18px;
-        padding: 20px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        height: {height - 44}px;
-        box-sizing: border-box;
-    ">
-        <div id="orb" style="
-            width: {ring_size}px;
-            height: {ring_size}px;
-            border-radius: 50%;
-            background: radial-gradient(circle, rgba(56,189,248,0.42) 0%, rgba(20,184,166,0.18) 65%, rgba(20,184,166,0.03) 100%);
-            border: 2px solid rgba(56,189,248,0.75);
-            box-shadow: 0 0 36px rgba(56,189,248,0.25);
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            transform: scale(0.74);
-            transition: transform 0.25s linear, border-color 0.4s ease;
-        ">
-            <div id="phase" style="font-size: 1.2rem; font-weight: 600; letter-spacing: 0.02em;">Inhala</div>
-            <div id="counter" style="font-size: 2.1rem; font-weight: 700; margin-top: 2px;">{inhale_s}</div>
+def _render_mirror_standby() -> None:
+    """Superficie de espejo en espera cuando la cámara aún no está activa."""
+    st.markdown(
+        """
+        <div class="mirror-standby">
+            <div class="mirror-standby-title">Espejo inteligente en espera</div>
+            <div>Pulsa <strong>Iniciar espejo en vivo</strong> para activar la cámara.<br/>
+            El vídeo se procesa en memoria y nunca se guarda en disco.</div>
         </div>
-        <div id="hint" style="margin-top: 16px; font-size: 0.92rem; color: {text_sub}; text-align: center;">
-            Sigue el círculo a tu ritmo · puedes pausar o salir cuando quieras
-        </div>
-        <div id="cycles" style="margin-top: 6px; font-size: 0.82rem; color: {text_sub};">
-            Ciclos completados: 0
-        </div>
-    </div>
-    <script>
-    (function() {{
-        const phases = [
-            {{ name: "Inhala suavemente", dur: {inhale_s}, from: 0.72, to: 1.08, color: "rgba(56,189,248,0.85)" }},
-            {{ name: "Mantén", dur: {hold1_s}, from: 1.08, to: 1.08, color: "rgba(45,212,191,0.85)" }},
-            {{ name: "Exhala despacio", dur: {exhale_s}, from: 1.08, to: 0.72, color: "rgba(99,102,241,0.80)" }},
-            {{ name: "Pausa", dur: {hold2_s}, from: 0.72, to: 0.72, color: "rgba(148,163,184,0.70)" }}
-        ].filter(p => p.dur > 0);
-
-        const orb = document.getElementById("orb");
-        const phaseEl = document.getElementById("phase");
-        const counterEl = document.getElementById("counter");
-        const cyclesEl = document.getElementById("cycles");
-
-        let idx = 0;
-        let phaseStart = performance.now();
-        let cycles = 0;
-
-        function tick(now) {{
-            const p = phases[idx];
-            const elapsed = (now - phaseStart) / 1000.0;
-            if (elapsed >= p.dur) {{
-                idx = (idx + 1) % phases.length;
-                if (idx === 0) {{
-                    cycles += 1;
-                    cyclesEl.textContent = "Ciclos completados: " + cycles;
-                }}
-                phaseStart = now;
-                requestAnimationFrame(tick);
-                return;
-            }}
-            const frac = Math.min(1.0, Math.max(0.0, elapsed / p.dur));
-            const ease = 0.5 - 0.5 * Math.cos(Math.PI * frac);
-            const scale = p.from + (p.to - p.from) * ease;
-            const remaining = Math.ceil(p.dur - elapsed);
-
-            orb.style.transform = "scale(" + scale.toFixed(3) + ")";
-            orb.style.borderColor = p.color;
-            phaseEl.textContent = p.name;
-            counterEl.textContent = String(remaining);
-            requestAnimationFrame(tick);
-        }}
-        requestAnimationFrame(tick);
-    }})();
-    </script>
-    """
-    components.html(html, height=height)
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-def breathing_exercise(*, dark_mirror: bool = True, focused: bool = False) -> None:
-    """
-    Acción voluntaria: guía de respiración (siempre opcional y reversible).
-    En modo Diseño A se muestra como tarjeta discreta desplegable;
-    en modo Diseño B puede abrirse a pantalla enfocada con salida en un clic.
-    """
-    state_key = "breathing_active"
-    if state_key not in st.session_state:
-        st.session_state[state_key] = False
-
-    if focused:
-        top_l, top_r = st.columns([3, 1])
-        with top_l:
-            st.subheader("Ejercicio voluntario de respiración guiada")
-            st.caption("Acción opcional de autocuidado · puedes salir en cualquier momento.")
-        with top_r:
-            if st.button("← Volver al panel", use_container_width=True, type="primary"):
-                st.session_state[state_key] = False
-                st.rerun()
-
-        preset_name = st.selectbox(
-            "Ritmo de respiración",
-            options=list(BREATHING_PRESETS.keys()),
-            index=0,
-            key="breathing_preset_focused",
-        )
-        inhale_s, hold1_s, exhale_s, hold2_s = BREATHING_PRESETS[preset_name]
-        _render_breathing_widget(inhale_s, hold1_s, exhale_s, hold2_s, dark_mirror, focused=True)
-        return
-
-    # Tarjeta discreta opcional
-    with st.container(border=True):
-        c1, c2 = st.columns([3, 1.3])
-        with c1:
-            st.markdown("**Pausa de autocuidado · Respiración guiada**")
-            st.caption("Siempre opcional y reversible. No sustituye consejo médico.")
-        with c2:
-            if not st.session_state[state_key]:
-                if st.button("Iniciar ejercicio", use_container_width=True):
-                    st.session_state[state_key] = True
-                    st.rerun()
-            else:
-                if st.button("Detener ejercicio", use_container_width=True, type="secondary"):
-                    st.session_state[state_key] = False
-                    st.rerun()
-
-        if st.session_state[state_key]:
-            preset_name = st.selectbox(
-                "Elige un ritmo cómodo",
-                options=list(BREATHING_PRESETS.keys()),
-                index=0,
-                key="breathing_preset_inline",
-            )
-            inhale_s, hold1_s, exhale_s, hold2_s = BREATHING_PRESETS[preset_name]
-            _render_breathing_widget(inhale_s, hold1_s, exhale_s, hold2_s, dark_mirror, focused=False)
+def _read_video_frame_at(video_path: Path, t_sec: float) -> np.ndarray | None:
+    """Lee un único frame RGB de un vídeo local en el instante t_sec (solo lectura)."""
+    if cv2 is None or not video_path.exists():
+        return None
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return None
+    try:
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(t_sec)) * 1000.0)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    finally:
+        cap.release()
 
 
 # ---------------------------------------------------------------------------
@@ -1302,8 +1195,59 @@ def _load_offline_session(
     return pd.DataFrame(), None, ""
 
 
+def _decorate_mirror_frame(
+    frame_bgr: np.ndarray,
+    roi: tuple[int, int, int, int] | None,
+    roi_valid: bool,
+    *,
+    mirror_flip: bool,
+    show_roi: bool,
+    hud_text: str,
+    hud_accent_bgr: tuple[int, int, int],
+) -> np.ndarray:
+    """Prepara el frame del espejo en RAM (efecto espejo, ROI opcional y sello HUD)."""
+    vis = cv2.flip(frame_bgr, 1) if mirror_flip else frame_bgr.copy()
+    h_f, w_f = vis.shape[:2]
+
+    if show_roi and roi is not None:
+        x1, y1, x2, y2 = roi
+        if mirror_flip:
+            x1, x2 = w_f - x2, w_f - x1
+        roi_bgr = (248, 189, 56) if roi_valid else (11, 158, 245)
+        cv2.rectangle(vis, (x1, y1), (x2, y2), roi_bgr, 2, cv2.LINE_AA)
+        cv2.putText(
+            vis,
+            "ROI torax",
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            roi_bgr,
+            1,
+            cv2.LINE_AA,
+        )
+
+    # Barra HUD translúcida superior simulando cristal de espejo inteligente
+    overlay = vis.copy()
+    bar_h = 38
+    cv2.rectangle(overlay, (14, 14), (min(w_f - 14, 340), 14 + bar_h), (15, 23, 42), -1)
+    cv2.addWeighted(overlay, 0.62, vis, 0.38, 0.0, vis)
+    cv2.circle(vis, (32, 33), 6, hud_accent_bgr, -1, cv2.LINE_AA)
+    cv2.putText(
+        vis,
+        hud_text,
+        (48, 38),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (241, 245, 249),
+        1,
+        cv2.LINE_AA,
+    )
+
+    return cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
+
+
 def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> None:
-    """Bucle en vivo de espejo inteligente usando webcam sin guardar imagen."""
+    """Bucle en vivo de espejo inteligente mostrando el streaming de la webcam."""
     if cv2 is None:
         st.error(
             "No se encontró `opencv-python`. Instálalo con `pip install -r requirements.txt` "
@@ -1327,7 +1271,7 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
                 st.session_state["webcam_running"] = True
                 st.rerun()
         else:
-            if st.button("⏹ Detener captura", type="secondary", use_container_width=True):
+            if st.button("⏹ Detener cámara", type="secondary", use_container_width=True):
                 st.session_state["webcam_running"] = False
                 st.rerun()
     with c2:
@@ -1339,18 +1283,33 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
         backend_txt = st.session_state.get("live_backend") or "Listo para iniciar"
         st.caption(backend_txt)
 
-    rpm_slot = st.empty()
-    preview_slot = st.empty()
+    col_mirror, col_hud = st.columns([1.45, 1.0], gap="large")
+    with col_mirror:
+        mirror_slot = st.empty()
+    with col_hud:
+        rpm_slot = st.empty()
+        status_slot = st.empty()
+
     st.markdown('<div class="soft-section-title">Evolución de la sesión</div>', unsafe_allow_html=True)
     chart_slot = st.empty()
 
     band_rpm = (cfg["filter"]["band"][0] * 60.0, cfg["filter"]["band"][1] * 60.0)
     win_len_s = float(cfg["window"]["length_s"])
     target_fps = float(cfg["video"]["target_fps"])
+    mirror_flip = bool(source.get("mirror_flip", True))
+    show_roi = bool(source.get("show_roi", True))
 
-    def _draw_live_snapshot(
-        rpm_df: pd.DataFrame, elapsed_s: float, latest_motion: float, roi_ok: bool
-    ) -> None:
+    def _draw_hud_and_chart(
+        rpm_df: pd.DataFrame,
+        elapsed_s: float,
+        latest_motion: float,
+        roi_ok: bool,
+        *,
+        redraw_chart: bool = True,
+    ) -> tuple[str, tuple[int, int, int]]:
+        hud_text = f"EN VIVO | Calibrando ({elapsed_s:.0f}/{win_len_s:.0f}s)"
+        hud_bgr = (184, 163, 148)
+
         with rpm_slot.container():
             if rpm_df.empty:
                 pct = min(100, int(round(100.0 * elapsed_s / max(1.0, win_len_s))))
@@ -1365,8 +1324,14 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
                 )
             else:
                 last = rpm_df.iloc[-1]
+                reliable_now = bool(last["reliable"])
                 reason = None
-                if not bool(last["reliable"]):
+                if reliable_now:
+                    hud_text = f"EN VIVO | {float(last['rpm']):.1f} rpm"
+                    hud_bgr = (191, 212, 45)
+                else:
+                    hud_text = "EN VIVO | Medida poco fiable"
+                    hud_bgr = (11, 158, 245)
                     if not roi_ok:
                         reason = "No se localizan claramente hombros/tórax en este momento."
                     elif latest_motion > cfg["quality"]["max_global_motion"]:
@@ -1375,28 +1340,46 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
                         reason = "Señal respiratoria poco clara (SNR bajo o inestable)."
                 show_current_rpm(
                     float(last["rpm"]),
-                    bool(last["reliable"]),
+                    reliable_now,
                     dark_mirror=True,
                     reason=reason,
                     t_label=f"t = {float(last['t_centro']):.0f} s",
                 )
 
-        with chart_slot.container():
-            if not rpm_df.empty:
-                show_evolution(rpm_df, dark_mirror=True, band_rpm=band_rpm)
+        with status_slot.container():
+            if rpm_df.empty:
+                st.progress(
+                    min(1.0, elapsed_s / max(1.0, win_len_s)),
+                    text=f"Ventana inicial: {elapsed_s:.0f} / {win_len_s:.0f} s",
+                )
             else:
-                st.caption("La curva aparecerá automáticamente al completarse la primera ventana.")
+                m1, m2 = st.columns(2)
+                m1.metric("ROI tórax", "Detectada" if roi_ok else "Perdida")
+                m2.metric("Movimiento global", f"{latest_motion:.3f}")
 
-    # Si no está capturando ahora mismo, mostramos el último estado guardado
+        if redraw_chart:
+            with chart_slot.container():
+                if not rpm_df.empty:
+                    show_evolution(rpm_df, dark_mirror=True, band_rpm=band_rpm)
+                else:
+                    st.caption("La curva aparecerá automáticamente al completarse la primera ventana.")
+
+        return hud_text, hud_bgr
+
+    # Si no está capturando ahora mismo, mostramos la superficie en espera + último estado
     if not st.session_state["webcam_running"]:
+        with mirror_slot.container():
+            _render_mirror_standby()
         rows = st.session_state["live_signal_rows"]
         elapsed = (rows[-1]["t"] - rows[0]["t"]) if len(rows) >= 2 else 0.0
-        _draw_live_snapshot(st.session_state["live_rpm_df"], elapsed, 0.0, True)
+        _draw_hud_and_chart(st.session_state["live_rpm_df"], elapsed, 0.0, True, redraw_chart=True)
         return
 
     cap = cv2.VideoCapture(int(source.get("camera_index", 0)))
     if not cap.isOpened():
         st.session_state["webcam_running"] = False
+        with mirror_slot.container():
+            _render_mirror_standby()
         st.error(
             "No se pudo acceder a la webcam. Comprueba los permisos o prueba otro índice de cámara."
         )
@@ -1406,8 +1389,11 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
     rows: list[dict[str, float | int]] = st.session_state["live_signal_rows"]
     t_offset = (rows[-1]["t"] + 1.0 / target_fps) if rows else 0.0
     t0 = time.monotonic()
-    last_ui_update = 0.0
+    last_frame_draw = 0.0
+    last_metrics_update = 0.0
     frame_period = 1.0 / target_fps
+    hud_text = "EN VIVO | Iniciando..."
+    hud_bgr = (184, 163, 148)
 
     try:
         while st.session_state["webcam_running"]:
@@ -1428,10 +1414,16 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
                 del rows[: len(rows) - max_rows]
 
             now_mono = time.monotonic()
-            if (now_mono - last_ui_update) >= 0.6:
-                last_ui_update = now_mono
+
+            # 1. Actualización periódica de estimación y gráfica (~1 Hz)
+            if (now_mono - last_metrics_update) >= 0.85:
+                last_metrics_update = now_mono
                 raw_df = pd.DataFrame(rows)
-                elapsed_s = float(raw_df["t"].iloc[-1] - raw_df["t"].iloc[0]) if len(raw_df) >= 2 else 0.0
+                elapsed_s = (
+                    float(raw_df["t"].iloc[-1] - raw_df["t"].iloc[0])
+                    if len(raw_df) >= 2
+                    else 0.0
+                )
 
                 rpm_df = st.session_state["live_rpm_df"]
                 if elapsed_s >= win_len_s:
@@ -1442,30 +1434,27 @@ def _render_live_webcam_mirror(source: dict[str, Any], cfg: dict[str, Any]) -> N
                     except ValueError:
                         pass
 
-                _draw_live_snapshot(
+                hud_text, hud_bgr = _draw_hud_and_chart(
                     rpm_df,
                     elapsed_s,
                     float(row["global_motion"]),
                     bool(row["roi_valid"]),
+                    redraw_chart=True,
                 )
 
-                if source.get("show_preview", False):
-                    vis = cv2.flip(frame.copy(), 1)
-                    if roi is not None:
-                        h_f, w_f = vis.shape[:2]
-                        x1, y1, x2, y2 = roi
-                        # Espejamos también las coordenadas de ROI para la vista previa
-                        mx1, mx2 = w_f - x2, w_f - x1
-                        color = (56, 189, 248) if row["roi_valid"] else (245, 158, 11)
-                        cv2.rectangle(vis, (mx1, y1), (mx2, y2), color[::-1], 2)
-                    vis_rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
-                    preview_slot.image(
-                        vis_rgb,
-                        caption="Guía temporal de encuadre (no se almacena ningún frame)",
-                        width=380,
-                    )
-                else:
-                    preview_slot.empty()
+            # 2. Streaming fluido del espejo (~15 FPS, desacoplado de matplotlib)
+            if (now_mono - last_frame_draw) >= 0.065:
+                last_frame_draw = now_mono
+                vis_rgb = _decorate_mirror_frame(
+                    frame,
+                    roi,
+                    bool(row["roi_valid"]),
+                    mirror_flip=mirror_flip,
+                    show_roi=show_roi,
+                    hud_text=hud_text,
+                    hud_accent_bgr=hud_bgr,
+                )
+                mirror_slot.image(vis_rgb, use_container_width=True)
 
             sleep_s = frame_period - (time.monotonic() - loop_start)
             if sleep_s > 0.002:
@@ -1489,10 +1478,27 @@ def _render_mirror_live_view(selection: dict[str, Any]) -> None:
 
     if source["type"] == SOURCE_WEBCAM:
         _render_live_webcam_mirror(source, cfg)
-    else:
-        rpm_df, _, info_label = _load_offline_session(source, cfg)
-        st.caption(f"Fuente activa: {info_label}")
+        return
 
+    rpm_df, _, info_label = _load_offline_session(source, cfg)
+    st.caption(f"Fuente activa: {info_label}")
+
+    has_video = source["type"] == SOURCE_VIDEO and (
+        source.get("path") is not None or source.get("uploaded") is not None
+    )
+
+    if has_video:
+        col_video, col_rpm = st.columns([1.35, 1.0], gap="large")
+        with col_video:
+            if source.get("uploaded") is not None:
+                st.video(source["uploaded"].getvalue())
+            elif source.get("path") is not None:
+                st.video(str(source["path"]))
+        rpm_parent = col_rpm
+    else:
+        rpm_parent = st.container()
+
+    with rpm_parent:
         if rpm_df.empty:
             show_current_rpm(
                 None,
@@ -1508,11 +1514,10 @@ def _render_mirror_live_view(selection: dict[str, Any]) -> None:
                 dark_mirror=True,
                 t_label=f"última ventana · t = {float(last['t_centro']):.0f} s",
             )
-            st.markdown('<div class="soft-section-title">Evolución reciente</div>', unsafe_allow_html=True)
-            show_evolution(rpm_df, dark_mirror=True, band_rpm=band_rpm)
 
-    st.markdown("")
-    breathing_exercise(dark_mirror=True, focused=False)
+    if not rpm_df.empty:
+        st.markdown('<div class="soft-section-title">Evolución reciente</div>', unsafe_allow_html=True)
+        show_evolution(rpm_df, dark_mirror=True, band_rpm=band_rpm)
 
 
 # ---------------------------------------------------------------------------
@@ -1526,11 +1531,6 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
 
     _inject_styles(dark_mirror=False)
     _render_header("Sesión interactiva")
-
-    # Estado enfocado del ejercicio de respiración guiada (reversible en un clic)
-    if st.session_state.get("breathing_active", False):
-        breathing_exercise(dark_mirror=False, focused=True)
-        return
 
     if source["type"] == SOURCE_WEBCAM:
         st.info(
@@ -1556,8 +1556,8 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
     if "timeline_playing" not in st.session_state:
         st.session_state["timeline_playing"] = False
 
-    # Barra superior de flujo temporal + acceso a respiración guiada
-    ctrl_1, ctrl_2, ctrl_3, ctrl_4 = st.columns([1.1, 1.0, 2.4, 1.5])
+    # Barra superior de flujo temporal
+    ctrl_1, ctrl_2, ctrl_3 = st.columns([1.2, 1.1, 2.7])
     with ctrl_1:
         if not st.session_state["timeline_playing"]:
             if st.button("▶ Reproducir", type="primary", use_container_width=True):
@@ -1581,11 +1581,6 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
             value="1x",
             label_visibility="collapsed",
         )
-    with ctrl_4:
-        if st.button("Respiración guiada", use_container_width=True):
-            st.session_state["timeline_playing"] = False
-            st.session_state["breathing_active"] = True
-            st.rerun()
 
     # Slider de instante temporal
     if len(times) > 1:
@@ -1605,8 +1600,24 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
     n_total = len(so_far)
     n_ok = int(so_far["reliable"].sum())
 
+    # Si la fuente es un vídeo local, mostramos el fotograma sincronizado en el espejo
+    if source["type"] == SOURCE_VIDEO and (
+        source.get("path") is not None or source.get("uploaded") is not None
+    ):
+        col_vid, col_main, col_side = st.columns([1.3, 1.7, 0.9], gap="medium")
+        with col_vid:
+            if source.get("path") is not None:
+                frame_rgb = _read_video_frame_at(source["path"], current_t)
+                if frame_rgb is not None:
+                    st.image(frame_rgb, caption=f"Fotograma del vídeo en t = {current_t:.0f} s", use_container_width=True)
+                else:
+                    st.video(str(source["path"]), start_time=int(current_t))
+            else:
+                st.video(source["uploaded"].getvalue(), start_time=int(current_t))
+    else:
+        col_main, col_side = st.columns([2.2, 1.0])
+
     # Lectura actual + resumen de fiabilidad acumulada
-    col_main, col_side = st.columns([2.2, 1.0])
     with col_main:
         show_current_rpm(
             float(current_row["rpm"]),
