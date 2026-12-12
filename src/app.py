@@ -386,11 +386,9 @@ class _LiveSignalExtractor:
     ) -> tuple[int, int, int, int] | None:
         if roi_raw is None or len(roi_raw) != 4:
             return None
-        a, b, c, d = [int(round(v)) for v in roi_raw]
-        # Soporta tanto (x1, y1, x2, y2) como (x, y, rw, rh)
-        if c > a and d > b and c <= w and d <= h:
-            return _LiveSignalExtractor._clip_roi(a, b, c, d, w, h)
-        return _LiveSignalExtractor._clip_roi(a, b, a + c, b + d, w, h)
+        # signal_extraction.detect_roi devuelve (x, y, bw, bh)
+        x, y, bw, bh = [int(round(v)) for v in roi_raw]
+        return _LiveSignalExtractor._clip_roi(x, y, x + bw, y + bh, w, h)
 
     def _detect_roi(
         self, frame_bgr: np.ndarray
@@ -399,14 +397,12 @@ class _LiveSignalExtractor:
 
         if self.use_external_detect_roi:
             try:
-                result = signal_extraction.detect_roi(frame_bgr, self.cfg)
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                result = signal_extraction.detect_roi(frame_rgb, self.cfg)
                 if isinstance(result, tuple) and len(result) == 2:
                     roi_raw, valid = result
                     roi = self._normalize_external_roi(roi_raw, w, h) if valid else None
                     return roi, int(bool(valid) and roi is not None)
-            except NotImplementedError:
-                self.use_external_detect_roi = False
-                self._init_fallback_detectors()
             except Exception:
                 self.use_external_detect_roi = False
                 self._init_fallback_detectors()
@@ -556,17 +552,36 @@ def _resample_signal_df(raw_df: pd.DataFrame, target_fps: float) -> pd.DataFrame
     )
 
 
+def _resize_frame_max(frame: np.ndarray, max_size: int | None) -> np.ndarray:
+    """Reduce el frame manteniendo proporción si supera max_size en su lado mayor."""
+    if not max_size:
+        return frame
+    h, w = frame.shape[:2]
+    scale = float(max_size) / max(h, w)
+    if scale >= 1.0:
+        return frame
+    return cv2.resize(
+        frame,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 def _extract_video_signal(video_path: Path, cfg: dict[str, Any]) -> tuple[pd.DataFrame, str]:
     """
-    Extrae la señal 1-D de un vídeo usando B1-B3 si está implementado o
+    Extrae la señal 1-D de un vídeo usando B1-B3 si está operativo o
     el extractor local con OpenCV como respaldo. No guarda frames.
     """
+    fallback_note = ""
     try:
-        df = signal_extraction.process_video(str(video_path), cfg)
+        with st.spinner("Extrayendo señal respiratoria con MediaPipe Pose (B1-B3)..."):
+            df = signal_extraction.process_video(str(video_path), cfg)
         if isinstance(df, pd.DataFrame) and not df.empty:
             return df, "src/signal_extraction.py"
     except NotImplementedError:
         pass
+    except Exception as exc:
+        fallback_note = f" · respaldo por error en B1-B3 ({type(exc).__name__})"
 
     if cv2 is None:
         raise RuntimeError(
@@ -583,10 +598,13 @@ def _extract_video_signal(video_path: Path, cfg: dict[str, Any]) -> tuple[pd.Dat
 
     target_fps = float(cfg["video"]["target_fps"])
     max_seconds = cfg["video"].get("max_seconds")
+    max_size = cfg["video"].get("max_size")
     step_frames = max(1, int(round(native_fps / target_fps)))
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
 
     extractor = _LiveSignalExtractor(cfg)
+    if fallback_note:
+        extractor.use_external_detect_roi = False
     rows: list[dict[str, float | int]] = []
     progress = st.progress(0.0, text="Extrayendo señal respiratoria del vídeo (procesado local)...")
 
@@ -600,7 +618,8 @@ def _extract_video_signal(video_path: Path, cfg: dict[str, Any]) -> tuple[pd.Dat
             if max_seconds is not None and t_sec > float(max_seconds):
                 break
             if frame_idx % step_frames == 0:
-                row, _ = extractor.step(frame, t_sec)
+                frame_proc = _resize_frame_max(frame, max_size)
+                row, _ = extractor.step(frame_proc, t_sec)
                 rows.append(row)
                 if total_frames > 0:
                     progress.progress(
@@ -614,7 +633,7 @@ def _extract_video_signal(video_path: Path, cfg: dict[str, Any]) -> tuple[pd.Dat
         progress.empty()
 
     raw_df = pd.DataFrame(rows)
-    return _resample_signal_df(raw_df, target_fps), extractor.backend_label
+    return _resample_signal_df(raw_df, target_fps), f"{extractor.backend_label}{fallback_note}"
 
 
 # ---------------------------------------------------------------------------
@@ -983,37 +1002,45 @@ def show_evolution(
     fig.patch.set_facecolor(bg_color)
     ax.set_facecolor(bg_color)
 
-    # 1. Tramos descartados (reliable == 0) sombreados en el eje temporal
-    unreliable_rows = df_vis[df_vis["reliable"] == 0]
+    # 1. Tramos descartados (reliable == 0) fusionados en bandas contiguas
+    t_vis = df_vis["t_centro"].to_numpy(dtype=float)
+    unreliable_mask = df_vis["reliable"].to_numpy(dtype=int) == 0
     shaded_labeled = False
-    for _, row in unreliable_rows.iterrows():
-        tc = float(row["t_centro"])
-        ax.axvspan(
-            tc - half_step,
-            tc + half_step,
-            color=discard_color,
-            alpha=0.18 if dark_mirror else 0.16,
-            hatch="//",
-            edgecolor=discard_color,
-            linewidth=0.0,
-            label="Tramo descartado (poco fiable)" if not shaded_labeled else None,
-        )
-        shaded_labeled = True
+    i = 0
+    while i < len(t_vis):
+        if unreliable_mask[i]:
+            j = i
+            while j + 1 < len(t_vis) and unreliable_mask[j + 1]:
+                j += 1
+            ax.axvspan(
+                t_vis[i] - half_step,
+                t_vis[j] + half_step,
+                color=discard_color,
+                alpha=0.18 if dark_mirror else 0.16,
+                hatch="//",
+                edgecolor=discard_color,
+                linewidth=0.0,
+                label="Tramo descartado (poco fiable)" if not shaded_labeled else None,
+            )
+            shaded_labeled = True
+            i = j + 1
+        else:
+            i += 1
 
     # 2. Serie fiable (con huecos NaN donde reliable == 0 para no inventar continuidad)
-    t_vis = df_vis["t_centro"].to_numpy(dtype=float)
     rpm_masked = np.where(
-        df_vis["reliable"].to_numpy(dtype=int) == 1,
+        ~unreliable_mask,
         df_vis["rpm"].to_numpy(dtype=float),
         np.nan,
     )
+    marker_size = 6.5 if len(t_vis) <= 20 else (4.0 if len(t_vis) <= 45 else 0.0)
     ax.plot(
         t_vis,
         rpm_masked,
         color=line_color,
         linewidth=2.4,
-        marker="o",
-        markersize=6.5,
+        marker="o" if marker_size > 0 else None,
+        markersize=marker_size,
         markerfacecolor=line_color,
         markeredgecolor=bg_color,
         markeredgewidth=1.2,
@@ -1539,7 +1566,47 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
         )
         return
 
-    rpm_df, _, info_label = _load_offline_session(source, cfg)
+    # Slider de intervalo temporal entre ventanas (por defecto 15 s según config.yaml)
+    win_len = int(cfg["window"]["length_s"])
+    default_step = max(
+        1, min(win_len, int(round(win_len * (1.0 - float(cfg["window"]["overlap"])))))
+    )
+    if "timeline_step_s" not in st.session_state:
+        st.session_state["timeline_step_s"] = default_step
+    elif st.session_state["timeline_step_s"] > win_len:
+        st.session_state["timeline_step_s"] = win_len
+
+    # Barra superior de flujo temporal + selector de intervalo
+    ctrl_1, ctrl_2, ctrl_3, ctrl_4 = st.columns([1.05, 1.0, 1.55, 2.0])
+    with ctrl_1:
+        play_btn_slot = st.empty()
+    with ctrl_2:
+        reset_clicked = st.button("⏮ Reiniciar", use_container_width=True)
+    with ctrl_3:
+        speed = st.select_slider(
+            "Velocidad de demo",
+            options=["0.5x", "1x", "2x"],
+            value="1x",
+        )
+    with ctrl_4:
+        step_s = st.slider(
+            "Intervalo entre ventanas (s)",
+            min_value=1,
+            max_value=max(2, win_len),
+            step=1,
+            key="timeline_step_s",
+            help=(
+                "Define cada cuántos segundos avanza la sesión y se evalúa la ventana "
+                "(ajusta el solape sobre la señal sin volver a procesar el vídeo)."
+            ),
+        )
+
+    effective_cfg = copy.deepcopy(cfg)
+    effective_cfg["window"]["overlap"] = max(
+        0.0, min(0.999, 1.0 - float(step_s) / float(max(1, win_len)))
+    )
+
+    rpm_df, _, info_label = _load_offline_session(source, effective_cfg)
     if rpm_df.empty:
         st.warning(
             "No hay ventanas estimadas para esta fuente. Comprueba que el fichero existe "
@@ -1548,17 +1615,51 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
         return
 
     rpm_df = rpm_df.sort_values("t_centro").reset_index(drop=True)
+
+    # Si es un CSV de RPM ya precalculado, submuestreamos si el usuario pide un paso mayor
+    if source["type"] == SOURCE_RPM_CSV and len(rpm_df) >= 2:
+        native_step = float(np.median(np.diff(rpm_df["t_centro"].to_numpy(dtype=float))))
+        if step_s > native_step + 0.5:
+            keep_idx = [0]
+            last_t = float(rpm_df["t_centro"].iloc[0])
+            for row_i in range(1, len(rpm_df)):
+                t_val = float(rpm_df["t_centro"].iloc[row_i])
+                if (t_val - last_t) >= (step_s - 1e-6):
+                    keep_idx.append(row_i)
+                    last_t = t_val
+            rpm_df = rpm_df.iloc[keep_idx].reset_index(drop=True)
+        elif step_s < native_step - 0.5:
+            st.caption(
+                f"Este CSV ya trae RPM precalculados cada {native_step:.0f} s. "
+                "Para visualizar intervalos menores usa **Señal cruda CSV** o **Vídeo local**."
+            )
+
     times = [float(x) for x in rpm_df["t_centro"].tolist()]
 
-    # Resetear índice si cambia la longitud de la sesión
-    if "timeline_idx" not in st.session_state or st.session_state["timeline_idx"] >= len(times):
-        st.session_state["timeline_idx"] = 0
     if "timeline_playing" not in st.session_state:
         st.session_state["timeline_playing"] = False
+    if "timeline_idx" not in st.session_state:
+        st.session_state["timeline_idx"] = 0
 
-    # Barra superior de flujo temporal
-    ctrl_1, ctrl_2, ctrl_3 = st.columns([1.2, 1.1, 2.7])
-    with ctrl_1:
+    # Si cambia el intervalo o la sesión, conservamos el instante temporal más cercano
+    prev_step = st.session_state.get("_prev_timeline_step_s")
+    if prev_step != step_s or st.session_state["timeline_idx"] >= len(times):
+        prev_t = st.session_state.get("timeline_t")
+        if prev_t is not None and len(times) > 0:
+            st.session_state["timeline_idx"] = int(
+                np.argmin(np.abs(np.asarray(times, dtype=float) - float(prev_t)))
+            )
+        else:
+            st.session_state["timeline_idx"] = 0
+        st.session_state["_prev_timeline_step_s"] = step_s
+
+    if reset_clicked:
+        st.session_state["timeline_idx"] = 0
+        st.session_state["timeline_t"] = times[0]
+        st.session_state["timeline_playing"] = False
+        st.rerun()
+
+    with play_btn_slot.container():
         if not st.session_state["timeline_playing"]:
             if st.button("▶ Reproducir", type="primary", use_container_width=True):
                 if st.session_state["timeline_idx"] >= len(times) - 1:
@@ -1569,26 +1670,15 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
             if st.button("⏸ Pausar", use_container_width=True):
                 st.session_state["timeline_playing"] = False
                 st.rerun()
-    with ctrl_2:
-        if st.button("⏮ Reiniciar", use_container_width=True):
-            st.session_state["timeline_idx"] = 0
-            st.session_state["timeline_playing"] = False
-            st.rerun()
-    with ctrl_3:
-        speed = st.select_slider(
-            "Velocidad de demo",
-            options=["0.5x", "1x", "2x"],
-            value="1x",
-            label_visibility="collapsed",
-        )
 
     # Slider de instante temporal
+    has_fractional = any(abs(t - round(t)) > 0.05 for t in times)
     if len(times) > 1:
         idx = st.select_slider(
-            f"Línea de tiempo de la sesión ({info_label})",
+            f"Línea de tiempo de la sesión ({info_label} · paso {step_s} s)",
             options=list(range(len(times))),
             value=int(st.session_state["timeline_idx"]),
-            format_func=lambda i: f"t = {times[i]:.0f} s",
+            format_func=lambda i: f"t = {times[i]:.1f} s" if has_fractional else f"t = {times[i]:.0f} s",
         )
         st.session_state["timeline_idx"] = int(idx)
     else:
@@ -1596,6 +1686,7 @@ def _render_timeline_session_view(selection: dict[str, Any]) -> None:
 
     current_row = rpm_df.iloc[idx]
     current_t = float(current_row["t_centro"])
+    st.session_state["timeline_t"] = current_t
     so_far = rpm_df.iloc[: idx + 1]
     n_total = len(so_far)
     n_ok = int(so_far["reliable"].sum())
