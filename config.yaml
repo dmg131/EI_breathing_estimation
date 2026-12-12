@@ -6,6 +6,7 @@ paths:
   signals: results/signals       # B3: señal cruda por vídeo (.csv)
   rpm: results/rpm               # B5: rpm por ventana (.csv)
   figures: results               # B7: tablas y figuras
+  reference_windows: results/referencias_por_ventana.csv
 
 video:
   target_fps: 20                 # remuestreo a FPS fijo
@@ -36,4 +37,7 @@ quality:
 
 evaluation:
   scenarios: [reposo, habla, movimiento]
-  baseline: mean_intensity       # método base de comparación
+  # baseline: mean_intensity       # método base de comparación
+  baseline: train_median
+
+out_dir: results/prueba_evaluate
