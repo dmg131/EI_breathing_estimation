@@ -11,6 +11,7 @@ Salida: un CSV por vídeo en results/signals/ con columnas
 
 from . import ROOT, load_config
 
+import json
 from pathlib import Path
 
 import cv2
@@ -110,51 +111,73 @@ def _derive_fs(h5file, datasets, resp_path, n, cfg) -> float:
 
 # --- B1 ---------------------------------------------------------------------
 
-def read_video(path: str, target_fps: float) -> np.ndarray:
-    """Devuelve los frames del vídeo remuestreados a target_fps (en formato RGB)."""
-    cap = cv2.VideoCapture(path)
+def _resize_max(frame, max_size):
+    """Reduce frame para que su lado mayor no pase de max_size px. Devuelve igual si ya cabe."""
+    if not max_size:
+        return frame
+    h, w = frame.shape[:2]
+    scale = float(max_size) / max(h, w)
+    if scale >= 1.0:
+        return frame
+    return cv2.resize(frame, (max(1, round(w * scale)), max(1, round(h * scale))),
+                      interpolation=cv2.INTER_AREA)
+
+
+def iter_video(path, target_fps, max_seconds=None, max_size=None):
+    """
+    Genera los frames del vídeo (RGB) remuestreados a target_fps, UNO A UNO.
+
+    No carga el vídeo entero en RAM: eso era inviable con MPSC-RR, donde un vídeo
+    de 1080p y 5 min pide ~30 GB si se guardan todos los frames a la vez. Como
+    generador, en memoria solo vive el frame actual.
+
+    max_seconds recorta la duración; max_size reduce la resolución (lado mayor en
+    px). La respiración es movimiento de baja frecuencia: a resolución reducida se
+    ve igual, y acota la memoria y el coste del flujo óptico con vídeos grandes.
+    """
+    cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise ValueError(f"No se pudo abrir el video en: {path}")
 
     orig_fps = cap.get(cv2.CAP_PROP_FPS)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
     if orig_fps <= 0 or total_frames <= 0:
         cap.release()
         raise ValueError("Metadatos de FPS o número de frames inválidos.")
 
-    # Calcular índices de frames a conservar
     duration = total_frames / orig_fps
-    num_target_frames = int(np.floor(duration * target_fps))
-    
-    # Instantes temporales ideales y su correspondencia en índices del vídeo original
-    target_times = np.arange(num_target_frames) / target_fps
-    target_indices = np.round(target_times * orig_fps).astype(int)
-    
-    # Asegurar rango válido
-    target_indices = np.clip(target_indices, 0, total_frames - 1)
+    if max_seconds:
+        duration = min(duration, float(max_seconds))
+    num_target = int(np.floor(duration * target_fps))
+    target_times = np.arange(num_target) / target_fps
+    target_indices = np.clip(np.round(target_times * orig_fps).astype(int), 0, total_frames - 1)
 
-    # Lectura secuencial eficiente
-    frames = []
-    current_idx = 0
-    target_ptr = 0
+    try:
+        current_idx = 0
+        target_ptr = 0
+        while target_ptr < len(target_indices):
+            ret, frame = cap.read()
+            if not ret:
+                break
+            # Un mismo frame puede corresponder a varios objetivos (si se upsamplea).
+            while target_ptr < len(target_indices) and current_idx == target_indices[target_ptr]:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)  # OpenCV usa BGR
+                yield _resize_max(rgb, max_size)
+                target_ptr += 1
+            current_idx += 1
+    finally:
+        cap.release()
 
-    while target_ptr < len(target_indices):
-        ret, frame = cap.read()
-        if not ret:
-            break
 
-        # Si el frame actual corresponde a uno (o varios, si upsampleamos) de los objetivos
-        while target_ptr < len(target_indices) and current_idx == target_indices[target_ptr]:
-            # Convertimos de BGR (OpenCV) a RGB (estándar en visión/MediaPipe/PyTorch)
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frames.append(frame_rgb)
-            target_ptr += 1
+def read_video(path: str, target_fps: float) -> np.ndarray:
+    """
+    Devuelve TODOS los frames remuestreados a target_fps (RGB) en un único array.
 
-        current_idx += 1
-
-    cap.release()
-    return np.array(frames)
+    Mantener en RAM el vídeo entero solo es viable con clips cortos; para eso y para
+    las pruebas. El pipeline (process_video) no usa esto: transmite con iter_video
+    para no quedarse sin memoria con los vídeos grandes del dataset.
+    """
+    return np.array(list(iter_video(path, target_fps)))
 
 def read_reference(path, cfg=None) -> tuple[np.ndarray, np.ndarray, float]:
     """
@@ -232,6 +255,10 @@ def detect_roi(frame, cfg, pose=None):
     Devuelve ((x, y, w, h), valid) en píxeles. La ROI va de hombro a hombro en
     horizontal y baja hacia el tórax una fracción roi.expand_down de la distancia
     entre hombros, de modo que su tamaño escala con la distancia a la cámara.
+
+    Diseñada para la vista frontal, que es la del espejo: la persona está enfrente.
+    El pipeline solo procesa vídeos 'front' (ver _discover_videos), así que no hay
+    que contemplar perfiles ni posturas tumbadas.
 
     valid=False cuando no hay landmarks, cuando la visibilidad de los hombros no
     llega a roi.min_detection_confidence o cuando el rectángulo sale degenerado.
@@ -318,7 +345,9 @@ def roi_to_signal(roi_frames, method):
     """
     ROI por frame -> señal 1-D ('optical_flow' o 'mean_intensity').
 
-    Devuelve un vector de la misma longitud que roi_frames.
+    roi_frames puede ser un array o un GENERADOR de recortes RGB: se recorre una
+    sola vez y en memoria solo vive el recorte anterior, así que sirve para el
+    streaming de process_video sin guardar todos los recortes.
 
     'optical_flow'   desplazamiento vertical acumulado de la ROI, en px. Farneback
                      entre recortes consecutivos da la componente vertical media
@@ -329,25 +358,26 @@ def roi_to_signal(roi_frames, method):
                      (evaluation.baseline). Sus unidades no son px, pero para estimar
                      una FRECUENCIA eso es indiferente.
     """
-    n = len(roi_frames)
-    if n == 0:
-        return np.zeros(0, dtype=np.float64)
-
-    grays = [cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in roi_frames]
-
     if method == "mean_intensity":
-        return np.array([float(g.mean()) for g in grays], dtype=np.float64)
+        vals = [float(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY).mean()) for f in roi_frames]
+        return np.array(vals, dtype=np.float64)
 
     if method != "optical_flow":
         raise ValueError(
             f"signal.method='{method}' desconocido: usa 'optical_flow' o 'mean_intensity'."
         )
 
-    dy = np.zeros(n, dtype=np.float64)
-    for i in range(1, n):
-        flow = cv2.calcOpticalFlowFarneback(grays[i - 1], grays[i], None, **_FLOW_PARAMS)
-        dy[i] = float(flow[..., 1].mean())      # [..., 1] = componente vertical
-    return np.cumsum(dy)
+    dy = []
+    prev = None
+    for f in roi_frames:
+        g = cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
+        if prev is None:
+            dy.append(0.0)                      # el primer recorte no tiene anterior
+        else:
+            flow = cv2.calcOpticalFlowFarneback(prev, g, None, **_FLOW_PARAMS)
+            dy.append(float(flow[..., 1].mean()))  # [..., 1] = componente vertical
+        prev = g
+    return np.cumsum(np.array(dy, dtype=np.float64))
 
 
 def global_motion(frames):
@@ -358,24 +388,22 @@ def global_motion(frames):
     reducido a _MOTION_SIZE, normalizada a [0, 1]. Se reduce el frame para que la
     medida no la domine el ruido del sensor píxel a píxel.
 
+    Como roi_to_signal, acepta un array o un generador: se recorre una vez y solo
+    guarda el frame reducido anterior.
+
     No es señal, es metadato: avisa de que la persona se ha movido o girado y de
     que el tramo no es de fiar aunque la FFT saque un pico limpio.
     """
-    n = len(frames)
-    if n == 0:
-        return np.zeros(0, dtype=np.float64)
-
-    small = [
-        cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), _MOTION_SIZE,
-                   interpolation=cv2.INTER_AREA).astype(np.float32)
-        for f in frames
-    ]
-    m = np.zeros(n, dtype=np.float64)
-    for i in range(1, n):
-        m[i] = float(np.abs(small[i] - small[i - 1]).mean() / 255.0)
-    if n > 1:
+    m = []
+    prev = None
+    for f in frames:
+        small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), _MOTION_SIZE,
+                           interpolation=cv2.INTER_AREA).astype(np.float32)
+        m.append(0.0 if prev is None else float(np.abs(small - prev).mean() / 255.0))
+        prev = small
+    if len(m) > 1:
         m[0] = m[1]                             # el primer frame no tiene anterior
-    return m
+    return np.array(m, dtype=np.float64)
 
 
 def process_video(video_path, cfg):
@@ -385,30 +413,53 @@ def process_video(video_path, cfg):
     Columnas [t, s_raw, roi_valid, global_motion], una fila por frame, según el
     contrato del README. t va a paso constante target_fps: de ello depende que la
     estimación de frecuencia de B4-B5 tenga sentido.
+
+    Se hace en DOS PASADAS por el vídeo, transmitiendo (sin cargarlo entero en RAM):
+      1. ROI por frame + global_motion. De las cajas válidas se fija una sola caja
+         estable (_stable_box), que por construcción necesita haber visto todos los
+         frames antes de recortar.
+      2. Flujo óptico sobre esa caja fija, recorte a recorte.
+    Leer el vídeo dos veces cuesta un poco más, pero la memoria queda acotada a unos
+    pocos frames pase lo que pase con la duración o la resolución.
     """
     fps = float(cfg["video"]["target_fps"])
-    frames = read_video(str(video_path), fps)
-    if len(frames) == 0:
-        raise ValueError(f"El vídeo no devolvió ningún frame: {video_path}")
-
     max_s = cfg["video"].get("max_seconds")
-    if max_s:
-        frames = frames[: int(round(float(max_s) * fps))]
-    n = len(frames)
+    max_size = cfg["video"].get("max_size")
 
-    # B2: se detecta en todos los frames (para roi_valid) y se fija una sola caja.
+    # --- PASADA 1: detección de ROI (B2) + movimiento global (B3) ---
     conf = float(cfg["roi"]["min_detection_confidence"])
+    roi_valid = []
+    valid_boxes = []
+    gm = []
+    prev_small = None
+    first_shape = None
     with mp.solutions.pose.Pose(
         static_image_mode=False,
         model_complexity=1,
         min_detection_confidence=conf,
         min_tracking_confidence=conf,
     ) as pose:
-        dets = [detect_roi(frames[i], cfg, pose=pose) for i in range(n)]
+        for frame in iter_video(video_path, fps, max_s, max_size):
+            if first_shape is None:
+                first_shape = frame.shape
+            box, valid = detect_roi(frame, cfg, pose=pose)
+            roi_valid.append(1 if valid else 0)
+            if valid:
+                valid_boxes.append(box)
+            # global_motion en línea para no releer el vídeo una 3ª vez; misma fórmula
+            # que global_motion() (que se conserva para pruebas y para la webcam de B6).
+            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY), _MOTION_SIZE,
+                               interpolation=cv2.INTER_AREA).astype(np.float32)
+            gm.append(0.0 if prev_small is None else float(np.abs(small - prev_small).mean() / 255.0))
+            prev_small = small
 
-    roi_valid = np.array([1 if v else 0 for _, v in dets], dtype=np.int8)
-    valid_boxes = [b for b, v in dets if v]
-    gm = global_motion(frames)
+    n = len(roi_valid)
+    if n == 0:
+        raise ValueError(f"El vídeo no devolvió ningún frame: {video_path}")
+    if n > 1:
+        gm[0] = gm[1]
+    roi_valid = np.array(roi_valid, dtype=np.int8)
+    gm = np.array(gm, dtype=np.float64)
     t = np.arange(n, dtype=np.float64) / fps
 
     if not valid_boxes:
@@ -423,10 +474,19 @@ def process_video(video_path, cfg):
             "global_motion": gm,
         })
 
-    x, y, bw, bh = _stable_box(valid_boxes, frames[0].shape)
-    roi_frames = frames[:, y:y + bh, x:x + bw]
+    x, y, bw, bh = _stable_box(valid_boxes, first_shape)
 
-    s = np.asarray(roi_to_signal(roi_frames, cfg["signal"]["method"]), dtype=np.float64)
+    # --- PASADA 2: señal de la ROI fija (B3), en streaming ---
+    def _roi_crops():
+        for frame in iter_video(video_path, fps, max_s, max_size):
+            yield frame[y:y + bh, x:x + bw]
+
+    s = np.asarray(roi_to_signal(_roi_crops(), cfg["signal"]["method"]), dtype=np.float64)
+    # Las dos pasadas usan el mismo remuestreo determinista, así que deben coincidir;
+    # si por un vídeo raro no lo hacen, se alinea al mínimo en vez de fallar.
+    if len(s) != n:
+        k = min(len(s), n)
+        s, roi_valid, gm, t = s[:k], roi_valid[:k], gm[:k], t[:k]
     s[roi_valid == 0] = np.nan                  # contrato: s_raw vacío si no hay ROI
 
     return pd.DataFrame({
@@ -437,38 +497,79 @@ def process_video(video_path, cfg):
     })
 
 
+def _discover_videos(dataset, cfg):
+    """
+    Lista [(ruta_vídeo, nombre_salida, vista)] del dataset MPSC-RR.
+
+    Se guía por metadata.json, que enumera los 31 vídeos reales y su vista. Usarlo
+    tiene dos ventajas sobre un rglob a ciegas: excluye dataset.mp4 (el vídeo-resumen
+    del repositorio, que no es un sujeto) y da la vista de cada vídeo, que es lo que
+    permite el filtrado.
+
+    Filtro de vista: el servicio simula un ESPEJO, así que solo interesa la vista
+    frontal. dataset.include_views (por defecto ['front']) selecciona las vistas a
+    procesar; back, side y lying se descartan porque no se corresponden con alguien
+    mirándose al espejo. Lista vacía o null = todas las vistas.
+    """
+    include = (cfg.get("dataset") or {}).get("include_views", ["front"])
+    include = {v.lower() for v in include} if include else None
+
+    meta = dataset / "metadata.json"
+    if meta.is_file():
+        info = json.loads(meta.read_text(encoding="utf-8"))
+        vids_root = dataset / "dataset"          # los .mov viven en <dataset>/dataset/
+        out = []
+        for vid in info["videos"].values():
+            view = str(vid.get("view_position", "")).lower()
+            if include is not None and view not in include:
+                continue
+            fn = vid["filename"]
+            path = vids_root / fn if (vids_root / fn).is_file() else dataset / fn
+            out.append((path, vid["video_id"], view))
+        return sorted(out, key=lambda t: t[1])
+
+    # Sin metadata: rglob por extensión, excluyendo el vídeo-resumen. No hay vista,
+    # así que no se puede filtrar; se avisa para no procesar en silencio lo que no toca.
+    print("[main] aviso: no hay metadata.json; no se puede filtrar por vista.")
+    vids = [p for p in dataset.rglob("*")
+            if p.suffix.lower() in _VIDEO_EXTS and p.name.lower() != "dataset.mp4"]
+    return sorted((p, "_".join(p.relative_to(dataset).with_suffix("").parts), "?")
+                  for p in vids)
+
+
 def main():
     cfg = load_config()
     dataset = ROOT / cfg["paths"]["dataset"]
     out_dir = ROOT / cfg["paths"]["signals"]
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    videos = sorted(p for p in dataset.rglob("*") if p.suffix.lower() in _VIDEO_EXTS)
+    videos = _discover_videos(dataset, cfg)
     if not videos:
         raise SystemExit(
-            f"No se encontró ningún vídeo en {dataset} "
-            f"(extensiones buscadas: {', '.join(_VIDEO_EXTS)}). "
-            "Descarga el dataset y revisa paths.dataset en config.yaml."
+            f"No hay vídeos que procesar en {dataset}. Revisa que el dataset esté "
+            "descargado, paths.dataset en config.yaml y dataset.include_views "
+            "(vistas seleccionadas)."
         )
 
     errors = []
-    for i, v in enumerate(videos, 1):
-        # COHFACE llama data.avi a todos los vídeos, así que el nombre de salida se
-        # construye con la ruta relativa (sujeto_sesion) para que sea único.
-        name = "_".join(v.relative_to(dataset).with_suffix("").parts)
+    for i, (v, name, view) in enumerate(videos, 1):
         out = out_dir / f"{name}.csv"
-        print(f"[{i}/{len(videos)}] {v.relative_to(dataset)} -> {out.name}", flush=True)
+        print(f"[{i}/{len(videos)}] {name} ({view}) -> {out.name}", flush=True)
+        if not v.is_file():
+            errors.append((name, FileNotFoundError(v)))
+            print(f"    ERROR: no existe el fichero {v}", flush=True)
+            continue
         try:
             df = process_video(v, cfg)
             df.to_csv(out, index=False)          # NaN -> campo vacío, según contrato
             print(f"    {len(df)} frames · ROI válida {df['roi_valid'].mean():.1%}", flush=True)
         except Exception as e:                   # un vídeo corrupto no corta la tanda
-            errors.append((v, e))
+            errors.append((name, e))
             print(f"    ERROR: {type(e).__name__}: {e}", flush=True)
 
     print(f"\n{len(videos) - len(errors)}/{len(videos)} vídeos procesados -> {out_dir}")
-    for v, e in errors:
-        print(f"  con error: {v.relative_to(dataset)}: {type(e).__name__}: {e}")
+    for name, e in errors:
+        print(f"  con error: {name}: {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":
