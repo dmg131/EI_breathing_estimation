@@ -31,7 +31,7 @@ Propuesta de arquitectura detallada: [docs/arquitectura_propuesta.md](docs/arqui
 
 | Bloque | Qué hace | Dónde |
 |---|---|---|
-| **B1** Ingesta | Lee el vídeo a FPS fijo y carga la señal de respiración de referencia, alineada en el tiempo. | `src/signal_extraction.py` |
+| **B1** Ingesta | Lee el vídeo a FPS fijo (con reescalado para acotar memoria) y carga la referencia respiratoria alineada en el tiempo. | `src/signal_extraction.py` |
 | **B2** ROI + seguimiento | Localiza hombros/tórax con MediaPipe Pose y mantiene una ROI estable frame a frame, invariante a la posición del usuario. | `src/signal_extraction.py` |
 | **B3** Señal de movimiento | Convierte la ROI en una serie temporal 1-D (flujo óptico vertical o intensidad media). | `src/signal_extraction.py` |
 | **B4** Preprocesado | Detrend, filtro Butterworth 0,1–0,5 Hz y ventaneo deslizante (30 s, 50 % de solape). | `src/estimate.py` |
@@ -117,6 +117,8 @@ perfectamente nítido, a 9,97 rpm. Un criterio basado solo en SNR la habría ace
 ├── config.yaml            # todos los parámetros del pipeline (contrato entre módulos)
 ├── requirements.txt
 ├── data/                  # dataset descargado por el usuario · NO versionado
+│   ├── mpsc-rr/           #   vídeos MPSC-RR + metadata.json
+│   └── annotations/       #   ground truth: timestamps de respiración (SÍ versionado)
 ├── results/               # señales, rpm y figuras generadas · NO versionado
 ├── fixtures/              # CSV de ejemplo: el contrato entre frentes · SÍ versionado
 ├── docs/                  # enunciados, propuesta de arquitectura y póster
@@ -130,13 +132,22 @@ perfectamente nítido, a 9,97 rpm. Un criterio basado solo en SNR la habría ace
 
 ## Datos
 
-**COHFACE** — vídeo facial sincronizado con señal de respiración de referencia.
-Descarga previa solicitud en <https://www.idiap.ch/dataset/cohface> y descomprimir en `data/cohface/`.
+**MPSC-RR** — vídeo RGB para estimación de frecuencia respiratoria sin contacto.
+Se descarga desde Hugging Face a `data/mpsc-rr/`:
+<https://huggingface.co/datasets/justchugh/MPSC-RR>.
+
+El dataset incluye varias vistas (*front*, *back*, *side*, *lying*). Como el servicio simula un
+**espejo**, solo usamos la vista **frontal** (`front`); el resto se descarta. Qué vistas se procesan se
+controla en `config.yaml` → `dataset.include_views` (por defecto `[front]`).
+
+**Ground truth.** El dataset no trae una señal física de respiración (cinturón). La referencia son
+**anotaciones manuales** de los instantes de cada respiración (`breath_id, time_s`), versionadas en
+`data/annotations/`. `src/evaluate.py` las convierte a rpm por ventana para comparar con las predicciones.
 
 Alternativa para validar el estimador de frecuencia aislado del problema de visión:
 **BIDMC PPG & Respiration** (PhysioNet), <https://physionet.org/content/bidmc/>.
 
-> Los datasets **no se redistribuyen** en este repositorio por sus condiciones de licencia.
+> Los vídeos del dataset **no se redistribuyen** en este repositorio por sus condiciones de licencia.
 
 ## Instalación y uso
 
@@ -144,10 +155,16 @@ Alternativa para validar el estimador de frecuencia aislado del problema de visi
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-python -m src.signal_extraction    # B1-B3 · vídeo -> results/signals/*.csv
+python -m src.signal_extraction    # B1-B3 · vídeo (solo vista front) -> results/signals/*.csv
 python -m src.estimate             # B4-B5 · señal -> results/rpm/*.csv
 python -m src.evaluate             # B7    · métricas y figuras -> results/
 streamlit run src/app.py           # B6    · demo del servicio
+```
+
+Para evaluar contra las anotaciones de respiración directamente:
+
+```bash
+python -m src.evaluate --ref data/annotations/preliminar --rpm results/rpm
 ```
 
 Los parámetros (banda, ventana, umbrales de calidad, rutas) se cambian en `config.yaml`, nunca en el código.

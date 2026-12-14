@@ -15,3 +15,4 @@ scikit-learn
 
 # Panel / demo (B6)
 streamlit
+starlette<1.0        # con starlette>=1.0 Streamlit 1.60 falla al servir las figuras (gráfico roto en el panel)
