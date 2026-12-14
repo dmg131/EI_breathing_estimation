@@ -115,6 +115,7 @@ perfectamente nítido, a 9,97 rpm. Un criterio basado solo en SNR la habría ace
 
 ```
 ├── config.yaml            # todos los parámetros del pipeline (contrato entre módulos)
+├── download_dataset.py    # descarga automática de MPSC-RR (por defecto solo vista 'front')
 ├── requirements.txt
 ├── data/                  # dataset descargado por el usuario · NO versionado
 │   ├── mpsc-rr/           #   vídeos MPSC-RR + metadata.json
@@ -132,13 +133,26 @@ perfectamente nítido, a 9,97 rpm. Un criterio basado solo en SNR la habría ace
 
 ## Datos
 
-**MPSC-RR** — vídeo RGB para estimación de frecuencia respiratoria sin contacto.
-Se descarga desde Hugging Face a `data/mpsc-rr/`:
-<https://huggingface.co/datasets/justchugh/MPSC-RR>.
+**MPSC-RR** — vídeo RGB para estimación de frecuencia respiratoria sin contacto
+(<https://huggingface.co/datasets/justchugh/MPSC-RR>, licencia CC BY 4.0).
 
 El dataset incluye varias vistas (*front*, *back*, *side*, *lying*). Como el servicio simula un
 **espejo**, solo usamos la vista **frontal** (`front`); el resto se descarta. Qué vistas se procesan se
 controla en `config.yaml` → `dataset.include_views` (por defecto `[front]`).
+
+### Descarga automática (solo vista `front`)
+
+Para no descargar el dataset completo (~5,5 GB), el repositorio incluye [`download_dataset.py`](download_dataset.py),
+que usa únicamente la librería estándar de Python y descarga por defecto **solo los vídeos de la vista `front`**
+junto a `metadata.json` en `data/mpsc-rr/`:
+
+```bash
+python download_dataset.py              # descarga solo vista 'front' en data/mpsc-rr/
+python download_dataset.py /otra/ruta   # opcional: especifica otra carpeta de destino
+```
+
+- Es **reanudable**: si la descarga se interrumpe, basta con volver a ejecutarlo y saltará los ficheros ya descargados.
+- Si en algún momento se necesitara bajar el dataset completo (las 4 vistas), basta con cambiar `VIEWS = ["front"]` por `VIEWS = []` en `download_dataset.py`.
 
 **Ground truth.** El dataset no trae una señal física de respiración (cinturón). La referencia son
 **anotaciones manuales** de los instantes de cada respiración (`breath_id, time_s`), versionadas en
@@ -155,6 +169,7 @@ Alternativa para validar el estimador de frecuencia aislado del problema de visi
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
+python download_dataset.py         # descarga solo la vista 'front' de MPSC-RR en data/mpsc-rr/
 python -m src.signal_extraction    # B1-B3 · vídeo (solo vista front) -> results/signals/*.csv
 python -m src.estimate             # B4-B5 · señal -> results/rpm/*.csv
 python -m src.evaluate             # B7    · métricas y figuras -> results/
