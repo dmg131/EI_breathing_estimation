@@ -2,14 +2,19 @@
 # Es el contrato entre los módulos: ningún parámetro debe estar escrito en el código.
 
 paths:
-  dataset: data/cohface          # dataset descargado por el usuario (no versionado)
+  dataset: data/mpsc-rr          # dataset descargado por el usuario (no versionado)
   signals: results/signals       # B3: señal cruda por vídeo (.csv)
   rpm: results/rpm               # B5: rpm por ventana (.csv)
   figures: results               # B7: tablas y figuras
+  reference_windows: results/referencias_por_ventana.csv
+
+dataset:
+  include_views: [front]         # espejo inteligente: solo vista frontal; se descartan back/side/lying
 
 video:
   target_fps: 20                 # remuestreo a FPS fijo
   max_seconds: null              # null = vídeo completo
+  max_size: 640                  # lado mayor máx. en px al procesar (null = resolución original)
 
 roi:
   source: pose                   # pose | face
@@ -36,4 +41,7 @@ quality:
 
 evaluation:
   scenarios: [reposo, habla, movimiento]
-  baseline: mean_intensity       # método base de comparación
+  # baseline: mean_intensity       # método base de comparación
+  baseline: train_median
+
+out_dir: results/prueba_evaluate
